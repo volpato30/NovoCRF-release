@@ -61,13 +61,14 @@ message if the program file is damaged.
 - **Operating system:** Windows 10 or 11 (x64), or Linux x64 with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+,
   RHEL / Rocky / AlmaLinux 9+).
 - **CPU:** x86-64 with AVX2 (Intel Haswell (2013) or later, AMD Zen or later).
-- **Memory:** 16 GB of RAM or more is recommended. Runs of 6,000 to 208,000 spectra used at most 8.4 GB (Linux,
-  16 threads, with a GPU).
+- **Memory:** 16 GB of RAM or more is recommended, 32 GB for large timsTOF runs or `--cross-run`. Single runs of
+  the paper's test sets used 3.7 to 13.1 GB (Linux, 32 threads, with a GPU; the most was a timsTOF HLA-II run of
+  111,840 spectra). With `--cross-run` every run is kept in memory until the end.
 - **GPU (optional):** an NVIDIA GPU with 12 GB of memory or more, and an NVIDIA driver for CUDA 12.0 or newer (driver
-  version 525 or newer; CUDA 13 drivers work too). The program contains code for every NVIDIA architecture from
-  Volta (V100) through Turing, Ampere (A100, RTX 30), Ada (L40, RTX 40), Hopper (H100) and Blackwell (B200, RTX 50),
-  plus a portable form that newer GPUs compile when the program starts. No CUDA toolkit is needed: the driver is
-  enough. Without a suitable GPU everything runs on the CPU.
+  version 525.60.13 or newer on Linux, 527.41 or newer on Windows; CUDA 13 drivers work too). The program contains
+  code for every NVIDIA architecture from Volta (V100) through Turing, Ampere (A100, RTX 30), Ada (L40, RTX 40),
+  Hopper (H100) and Blackwell (B200, RTX 50), plus a portable form that newer GPUs compile when the program starts.
+  No CUDA toolkit is needed: the driver is enough. Without a suitable GPU everything runs on the CPU.
 
 ---
 
@@ -99,20 +100,34 @@ switch them on with `--ptms`, see [Modifications](#modifications).
 
 ## What a run does
 
-By default NovoCRF decodes each run **twice**:
+By default NovoCRF decodes each run **twice** and adapts to the run between the two rounds:
 
-1. **Round 1:** every spectrum is decoded with the built-in model.
-2. **Between the rounds,** the model learns from the run's own confident answers (at least 1,000 are needed): part
-   of the model is fine-tuned on them, the precursor and fragment m/z are calibrated, the precursor mass is
-   re-checked from the fragment ions, and a retention-time term is fitted (raw input, or MGF with `RTINSECONDS`).
-3. **Round 2:** every spectrum is decoded again. These are the final predictions.
+1. **Round 1:** every spectrum is decoded with the built-in model (its 800 most intense peaks), and its last
+   candidates are re-ranked with a retention-time term fitted on the run's confident answers. Then the spectra
+   of one peptide in the run support each other (**sibling fusion**): spectra whose precursor masses agree within
+   10 ppm (any charge) and that elute within 120 s, and partner spectra of the same peptide with one more
+   modification site or one residue more or less at a terminus, score each other's best candidates on their own
+   peaks, and each spectrum's answer is chosen with its siblings' scores. A poorly fragmented spectrum can borrow
+   the evidence of a better one.
+2. **Between the rounds,** the model learns from the run's own confident answers (at least 1,000 are needed; answers
+   that a sibling confirms then join them): part of the model is fine-tuned on them, the precursor and fragment m/z are
+   calibrated, the precursor mass is re-checked from the fragment ions, and the retention-time predictor is
+   fine-tuned on the run (kept only if it predicts held-out answers better).
+3. **Round 2:** every spectrum is decoded again with the fine-tuned model, re-ranked with the retention-time term
+   of the tuned predictor, and fused with its siblings again. These are the final predictions.
+4. **Scores:** every answer gets a calibrated probability of being right (`score`) and a confidence per residue
+   (`aa_scores`, from the fragment ions around each residue), see [Output](#output).
 
-Round 2 takes about as long as round 1. `--no-otf` stops after round 1 (half the time, somewhat lower recall). A
-run with fewer than 1,000 confident answers keeps its round-1 predictions.
+The sibling fusion and the retention-time steps need retention times: raw input has them, an MGF only with
+`RTINSECONDS`. Round 2 takes about as long as round 1. `--no-otf` stops after round 1 (half the time, lower
+recall); `--no-siblings` switches the sibling fusion off. A run with fewer than 1,000 confident answers is not
+fine-tuned and not decoded again; its round-1 candidates still get the tuned retention-time term and the final
+sibling fusion, so a few of its final answers can differ from round 1's.
 
 Next to the output CSV NovoCRF writes:
 
-- `NAME.round1.csv`: the round-1 predictions (what `--no-otf` gives), as soon as round 1 is done.
+- `NAME.round1.csv`: the round-1 predictions (the answers and scores that `--no-otf --rt-finetune off` gives), as
+  soon as round 1 is done.
 - `NAME.log`: everything the program prints: the computer and the devices used, warnings, and at the end the time
   of each part (`timing: reading, round 1, between the rounds, round 2, writing; total`).
 
@@ -120,20 +135,20 @@ Next to the output CSV NovoCRF writes:
 
 ## Output
 
-A CSV file with one row per spectrum, in input order. The columns follow the
+A CSV file with one row per decoded spectrum, in input order: for raw input every MS2 scan that has peaks and a
+precursor charge, for MGF input every spectrum that can be read (see [Errors](#errors)). The columns follow the
 [denovo_benchmarks](https://github.com/PominovaMS/denovo_benchmarks) common format, plus extras:
 
 | Column | Meaning |
 |--------|---------|
-| `spectrum_id` | `<run>:<index>`: the run's file name without extension, and the 0-based index of the spectrum in the run |
+| `spectrum_id` | `<run>:<index>`: the run's file name without extension, and the 0-based index of the row among the run's rows (use `title` to find the scan) |
 | `sequence` | the predicted peptide in ProForma with UNIMOD codes, e.g. `[UNIMOD:1]-PEPC[UNIMOD:4]M[UNIMOD:35]K`; empty if no peptide fits the precursor mass |
-| `score` | confidence from 0 to 1: the calibrated probability that the whole peptide is correct |
-| `aa_scores` | per-residue scores (the peptide score repeated; an N-terminal modification counts as a residue) |
+| `score` | from 0 to 1: the calibrated probability that the whole peptide is correct. It combines the last reranker's confidence with the retention-time term and the sibling fusion (and `--cross-run`) where they ran; an answer taken from its siblings is not scored higher the more its own spectrum is against it. Use it to rank or filter the answers |
+| `aa_scores` | the local confidence of each residue, from 0 to 1, comma-separated, one value per token of `sequence` (an N-terminal modification repeats the first residue's value). It comes from the spectrum alone: how well the fragment ions on both sides of the residue support it (b / y ions, a ions, neutral losses, internal fragments and their mass errors), by a small model fitted on each run's confident answers. More and stronger supporting ions never lower it |
 | `novocrf_sequence` | the same peptide with mass deltas, e.g. `C+57.021`, `M+15.995`, `+42.011` (N-terminal) |
-| `isotope` | the precursor isotope of the answer: 0 = the measured (monoisotopic) precursor; with `--m1` or `--isotopes`, the offset chosen (1 = the +1 isotope) |
+| `isotope` | the precursor isotope of the answer: 0 = `precursor_mz` is the monoisotopic peak (raw input: the one found in the MS1 data). Where the MS1 data leave two monoisotopic candidates nearly tied, NovoCRF decodes the runner-up too, and an answer from it carries its offset: 1 = `precursor_mz` is the first 13C isotope peak (the peptide's mass is one 13C step, 1.00336 Da, below the mass that `precursor_mz` and `charge` give), −1 = one step above it; values go from −2 to 2 |
 | `charge`, `precursor_mz` | the precursor used (raw input: corrected from the MS1 data, see below) |
 | `title` | raw input: `<run>.<scan>.<scan>.<charge>` (timsTOF: the precursor id in place of the scan), so you can map each row back to its scan; MGF input: the spectrum's `TITLE` |
-| `q_value` | with `--fdr` only: the q-value from decoy spectra, computed within the run |
 
 - **I and L** are both reported as **L**; **deamidated N/Q** as **D/E** (identical masses).
 - **Fixed carbamidomethyl C** is `C[UNIMOD:4]` (`C+57.021`).
@@ -143,9 +158,9 @@ Example:
 
 ```
 spectrum_id,sequence,score,aa_scores,novocrf_sequence,isotope,charge,precursor_mz,title
-C1_1_03:994,GSC[UNIMOD:4]FHR,0.99691,"0.99691,0.99691,0.99691,0.99691,0.99691,0.99691",GSC+57.021FHR,0,2,382.168152,C1_1_03.2583.2583.2
-C1_1_03:1864,[UNIMOD:1]-LVSETNDTK,0.96636,"0.96636,0.96636,0.96636,0.96636,0.96636,0.96636,0.96636,0.96636,0.96636,0.96636",+42.011LVSETNDTK,0,2,524.758484,C1_1_03.3474.3474.2
-C1_1_03:2917,LYDSM[UNIMOD:35]K,0.96384,"0.96384,0.96384,0.96384,0.96384,0.96384,0.96384",LYDSM+15.995K,0,2,386.680725,C1_1_03.4554.4554.2
+C1_1_03:994,GSC[UNIMOD:4]FHR,0.99220,"0.87,0.99,1.00,1.00,0.99,0.95",GSC+57.021FHR,0,2,382.168152,C1_1_03.2583.2583.2
+C1_1_03:1864,[UNIMOD:1]-LVSETNDTK,0.75362,"0.95,0.95,0.98,0.96,0.91,0.93,0.86,0.92,0.96,0.88",+42.011LVSETNDTK,0,2,524.758484,C1_1_03.3474.3474.2
+C1_1_03:2917,LYDSM[UNIMOD:35]K,0.98973,"0.89,0.92,0.91,0.83,0.94,0.92",LYDSM+15.995K,0,2,386.680725,C1_1_03.4554.4554.2
 ```
 
 ---
@@ -158,19 +173,20 @@ NovoCRF checks the computer when it starts. It uses the first NVIDIA GPU that qu
 - the GPU has 12 GB of memory or more,
 - the program has code for its architecture (every architecture listed under System requirements).
 
-It then runs the neural-network parts (the CRF's scorer, the three rerankers, the fragment-intensity predictor and
-the fine-tuning between the rounds) on the GPU, and the rest (spectrum preprocessing, the exact candidate search) on
-all CPU cores. It uses about 9 GB of GPU memory at most, whatever the GPU and the input.
+It then runs the neural-network parts (the CRF's scorer, the three rerankers, the fragment-intensity predictor, the
+fine-tuning between the rounds and the retention-time predictor's tuning) and the decoding of most CRF lattices on
+the GPU, and the rest (spectrum preprocessing, the exact candidate search, the dense lattices) on all CPU cores. It
+uses about 9 GB of GPU memory at most, whatever the GPU and the input.
 
 The log says what it found and what runs where, for example:
 
 ```
 host: CPU AMD EPYC 7513 32-Core Processor, 128 hardware threads
-host: GPU 0 NVIDIA A100-SXM4-80GB [PCI 0000:01:00], 79.3 GiB, compute capability 8.0 (qualifies)
-host: NVIDIA driver supports CUDA 13.4; this build: CUDA 12.8
-compute: CPU (16 threads) + GPU 0 (NVIDIA A100-SXM4-80GB [PCI 0000:01:00])
-  on the GPU: CRF potentials (features + scorer MLP), first-stage reranker, second-stage reranker, intensity predictor, last-stage reranker, on-the-fly fine-tuning (CRF training, predictor trunk)
-  on the CPU: spectrum preprocessing, k-best search, reranker evidence features, CRF edge scores + Viterbi, predictor head training (fine-tuning)
+host: GPU 0 NVIDIA A100-SXM4-80GB [PCI 0000:81:00], 79.3 GiB, compute capability 8.0 (qualifies)
+host: NVIDIA driver supports CUDA 13.5; this build: CUDA 12.8
+compute: CPU (32 threads) + GPU 0 (NVIDIA A100-SXM4-80GB [PCI 0000:81:00])
+  on the GPU: CRF potentials (features + scorer MLP), first-stage reranker, second-stage reranker, intensity predictor, last-stage reranker, on-the-fly fine-tuning (CRF training, predictor trunk and head)
+  on the CPU: spectrum preprocessing, k-best search, reranker evidence features, CRF edge scores + Viterbi (of the dense lattices; the others on the GPU with the potentials)
 ```
 
 Without a qualifying GPU the `compute:` line says why, e.g. `compute: CPU only (32 threads): no NVIDIA driver
@@ -179,11 +195,30 @@ found`, and everything runs on the CPU.
 - `--no-gpu` runs on the CPU even when a GPU qualifies. `--device N` picks GPU N (CUDA numbering; an error if it
   cannot be used). `CUDA_VISIBLE_DEVICES` works as usual.
 - **GPU and CPU results are not bit-identical.** The GPU sums in a different order and fine-tunes in single
-  precision, so near-ties can be decided differently, mostly in round 2: on one test set 93% of the final answers
-  were identical, with recall 84.46 on the GPU and 84.41 on the CPU. Runs on the same computer give identical
-  results; another GPU model or operating system can decide a few near-ties differently.
+  precision, so near-ties can be decided differently, mostly in round 2. On the CPU alone each sibling in the
+  sibling fusion also offers only its best candidate (five with a GPU; the work is about five times smaller). On
+  the paper's twelve test sets, CPU-only runs gave other final answers than CPU + GPU runs for 31% of the spectra
+  (4.4% after round 1), and peptide recall between 0.9 points lower and 0.8 points higher.
+- **Windows and Linux results are not bit-identical either:** the two programs are built by different compilers,
+  which round some sums differently, and different GPU models can also decide near-ties differently. The paper's
+  numbers come from the Windows program on an RTX 3090. On 16 of its test sets, the Linux program on an A100 gave the
+  same round-1 recall (within 0.01 points) and a final recall between 0.68 points lower and 0.35 points higher.
+  Runs of one program on one kind of computer give identical results.
 - On a shared computer, the first qualifying GPU is used even if another job is using it: choose one with
   `--device` or `CUDA_VISIBLE_DEVICES`. `NOVOCRF_GPU_MEM=6` limits the working memory to 6 GB.
+
+### Speed
+
+Throughput on the paper's twelve test sets (1,199,706 MS2 spectra in their raw files, each run on its own), on one
+desktop computer with 32 CPU threads and an RTX 3090:
+
+| | Round 1 only | Both rounds (default) |
+|---|---|---|
+| CPU + GPU | 676 spectra/s | 313 spectra/s |
+| CPU only (`--no-gpu`) | 342 spectra/s | 130 spectra/s |
+
+With `--cross-run` on three runs of one sample, counted over the spectra of all three runs: 162 spectra/s with the
+GPU, 102 spectra/s on the CPU alone.
 
 ---
 
@@ -208,7 +243,8 @@ Framework, and NovoCRF skips them (it tells you if those are all it finds). `Dot
 
 ### Bruker timsTOF `.d`
 
-1. Download the **TDF SDK** from the official Bruker download page:
+1. Download the **TDF SDK** from the official Bruker download page (it asks you to sign in with a Bruker account;
+   new users can register there):
    <https://www.bruker.com/service/support-upgrades/software-downloads/mass-spectrometry.html>
 2. From the SDK, take the shared library for your platform:
    - Windows: `timsdata.dll` (also install the *Microsoft Visual C++ 2015–2022 Redistributable (x64)*)
@@ -251,9 +287,8 @@ is off until you name it with `--ptms`.**
 - **Deamidation is not a switch.** A deamidated N or Q has exactly the mass of D or E, so NovoCRF always
   considers it and always reports it as D or E, whatever `--ptms` says. The name `deamidation` is accepted in
   `--ptms` but changes nothing.
-- Releases before v0.0.2 searched every name but `phospho` by default. For those searches, give
-  `--ptms oxidation,acetylation,carbamylation,pyroglu,unmodified_c`.
-- `--max-ptms N` allows at most N variable modifications per peptide (default: no limit).
+- `--max-ptms N` allows at most N variable modifications per peptide (default: no limit). It does not limit the
+  candidates that the sibling fusion's modification partners add.
 
 ### Cysteine
 
@@ -289,21 +324,32 @@ and `[...]` itself; a folder or a pattern takes only its `.raw`, `.d` and `.mgf`
 - **Each run on its own (the default):** the runs are decoded one by one, and each is fine-tuned on its own
   confident answers: every run gets exactly the predictions it gets when given alone. The model is loaded and the
   GPU set up once.
+- **`--cross-run` (experimental, off by default):** for replicate runs of one sample and gradient. Spectra of
+  different runs with the same precursor mass and the same retention time support each other in the sibling
+  fusion, as siblings within a run do. The common time scale and the matching window are fitted automatically from
+  the confident peptides each pair of runs shares; runs of other samples (fewer than 50 shared confident peptides)
+  are not linked. **A run's answers then depend on the other runs given**, and every run is kept in memory until
+  the end, so host memory grows with the number and size of the runs. `--xrun-irt-range X` widens the largest
+  window for runs whose retention times spread more than normal replicates do (the log names such run pairs).
 - **`--pooled-otf`:** one fine-tuning on the confident answers pooled over all runs (round 1 of every run, the
   fine-tuning, then round 2 of every run). This helps small runs of one sample type (fewer than 1,000 confident
-  answers each); runs that differ (treatments, instruments) can lose.
+  answers each); runs that differ (treatments, instruments) can lose. It runs without the sibling fusion and the
+  per-run retention-time tuning, which need each run's own last-stage lists.
 - **Output:** `-o results/` (any name not ending in `.csv`) writes `results/<run>.csv` and
   `results/<run>.round1.csv` per run, with `results/novocrf.log`; `-o all.csv` writes one CSV of every run's
   predictions, joined in input order. Without `-o`: `novocrf_results/`.
-- A run that cannot be read is skipped and named at the end; the others are decoded.
+- A run that cannot be read is skipped and named at the end; the others are decoded, and the program exits with
+  code 1.
 
 ---
 
 ## Options
 
 ```
-usage: novocrf INPUT... [-o PATH] [--weights FILE] [--ptms LIST] [--extra-ptms LIST] [--fdr] [--threads N]
+usage: novocrf INPUT... [-o PATH] [--weights FILE] [--ptms LIST] [--extra-ptms LIST] [--threads N]
                [more options below]
+An option and its value are two words (--threads 4). An option given twice, or with its opposite (--x and
+--no-x): the last one counts, and a note says so, as it does for an option that has no effect with another.
 
 Input and output
   INPUT        Thermo .raw files, Bruker timsTOF .d folders, MGF files, folders of these, or wildcard patterns
@@ -319,10 +365,19 @@ Input and output
                several. An earlier run's outputs of the same names are replaced. Next to it: NAME.log (all
                that is printed here, with the time of each round; several runs in a folder: novocrf.log)
                and, when the fine-tuning runs (the default), NAME.round1.csv: the first round's predictions
-               (what --no-otf gives), written as soon as that round is done
+               (the answers and scores of --no-otf --rt-finetune off), written as soon as that round is done.
+               --out is the same option
+               The CSV's score: the probability that the answer is right, from the last reranker and, where
+               they ran, the retention-time term and the fusion with sibling (and --cross-run) spectra; without
+               a retention-time term and without fusion it is the last reranker's calibrated confidence
+               The CSV's aa_scores: one score from 0 to 1 per residue of the answer, one per token of sequence
+               (an N-terminal modification repeats the first residue's value),
+               from the spectrum alone: how well the fragment ions on both sides of the
+               residue support it, by a model fitted on each run's confident answers (always on)
   --weights F  a model file instead of the model built into the program
   --           what follows are inputs, even a name that starts with -
   --version    the program's version
+  -h, --help   this text
 
 Modifications and precursor
   --ptms L     enabled variable PTMs: comma-separated subset of
@@ -333,18 +388,15 @@ Modifications and precursor
   --extra-ptms L  PTMs the model was not trained on, as residue + mass delta, e.g. C+119.004,P+15.995
                (one at the mass of a built-in edge that is switched on is skipped with a warning;
                --allow-duplicate-ptms keeps it; at the mass of one switched off, e.g. S+79.966 without phospho,
-               it is searched as a user PTM)
+               it is searched as a user PTM; a residue heavier than 50,000 Da is refused)
   --extra-prior X  added to the --extra-ptms residues' prior (default 0; lower it for fewer calls)
   --max-ptms N at most N variable PTMs per peptide: oxidation, phospho, N-terminal mods and --extra-ptms
                (deamidated N/Q read as D/E and are not counted); default -1 = no limit
   --no-cam     no carbamidomethyl C (C+57.021) edge: for non-alkylated samples (with --ptms ...,unmodified_c)
-  --m1         also consider that the precursor m/z is the +1 isotope (M1) peak
-  --isotopes L precursor isotope offsets to consider (-3 to 5, the first 0), e.g. 0,1,2 or 0,1,-1
-               (overrides --m1)
 
 Search
-  --peaks N    read the N most intense peaks of every spectrum (default: the model file's; the bundled
-               model reads 400 at every charge)
+  --peaks N    read the N most intense peaks of every spectrum (default 800; 0: the model file's count, 400
+               at every charge for the built-in model)
   --nbest N    CRF candidates per spectrum for the rerankers (default 1000)
   --nbest-hi N candidates for precursors heavier than 1800 Da (default 2500; 0, or not above --nbest:
                --nbest for all)
@@ -356,7 +408,8 @@ Learnt on each run (from its own confident answers; each step can be switched of
                rerankers' fragment-intensity predictor are trained on the run's confident answers (the 30%
                most confident with >= 6 residues; >= 1000 needed), then every spectrum is decoded again
   --reranker-otf  fine-tune the rerankers' intensity predictor only, not the CRF: less gain, faster (only the
-               last stage runs again; with --pooled-otf every run is decoded again in full)
+               last stage runs again, without the calibrations and precursor votes below; with --pooled-otf
+               every run is decoded again in full)
   --no-otf     no fine-tuning: one round of prediction (the retention-time term below still applies)
   --pooled-otf several runs of one experiment: one fine-tuning on the confident answers pooled over all runs
                (first pass of every run, fine-tuning, second pass of every run), instead of each run its own.
@@ -365,8 +418,21 @@ Learnt on each run (from its own confident answers; each step can be switched of
                too; calibration, precursor votes and retention time stay per run
   --otf-pool-max N  with --pooled-otf: fine-tune on at most N pooled answers (random subset; default 100000;
                0 = all)
-  between the passes:
-    --no-prec-cal   precursor calibration: the run's precursor error (ppm) is removed
+  --cross-run  several runs of one sample and gradient (experimental, off by default): spectra of different runs
+               with the same precursor mass (each run calibrated) and the same retention time on a common scale
+               support each other in the sibling fusion; a run's answers then depend on the other runs given, and
+               every run is kept in memory until the end. Every run's first pass is done first; both fusions link
+               across runs (answers a cross-run sibling confirms join the fine-tuning set). The time scale and
+               the window are automatic: per run pair, one run's retention time mapped onto the other's on the
+               confident peptides both found (the iRT predictor's scale where that cannot be fitted); the window
+               is clamp(3 x the robust sigma of their aligned-time differences, 1 iRT, --xrun-irt-range)
+  --xrun-irt-range X  the largest half-window the automatic rule may use, in iRT units (default 8;
+               0: no limit). A run pair whose retention times spread more than normal replicates do (e.g. a
+               chemically treated run, another LC setup) is held at it, and the log says so: raise X when such
+               runs should still be linked across
+  between the passes (with --otf only):
+    --no-prec-cal   precursor calibration: the run's precursor error (ppm) is removed, as a cubic in m/z
+               where that fits the most confident answers' errors 10% tighter than one offset (timsTOF)
     --no-ms2-cal    MS2 calibration: the fragment m/z shift, fitted as a 4th-degree polynomial of m/z, is
                removed from the peaks
     --prec-vote replace|second|off   the y ions of every first-pass answer vote for the precursor mass;
@@ -380,24 +446,36 @@ Learnt on each run (from its own confident answers; each step can be switched of
                answers (>= 500 needed), and |observed - predicted RT| re-ranks every spectrum's last candidates
   --rt-weight W  the retention-time term's weight per sigma of the run's RT error (default 1.0 with the
                model's iRT predictor; 0 = fitted on the run's confident answers)
-
-False discovery rate
-  --fdr        q-values from decoy spectra (after NovoBoard, Tran et al. 2024): every spectrum gets a decoy
-               (same precursor, --decoy-remove X (0.5) of its peaks replaced by peaks of the run) that is
-               decoded like a target, about 2x the time; the CSV gets a q_value column (several runs: the
-               q-values of each run are its own). X: above 0 and at most 1
+  --rt-finetune top|head|off  before the last pass's retention-time term, the iRT predictor is fine-tuned on
+               the run's confident answers: its head and second layer (top, the default; the whole step
+               ~0.5-3 s per run with a GPU, ~3-20 s on 16 CPU threads without one), its head only (head), or
+               not (off); kept only if it predicts held-out answers better
+  --rt-penalty t|linear  the retention-time term: the log-likelihood ratio of the run's Student-t error model
+               (t, the default), or linear in |error| / sigma, capped
+  --no-siblings  no sibling fusion. By default (runs with retention times) spectra of the run with the same
+               precursor mass (10 ppm, any charge) eluting within 120 s score each other's last candidates on
+               their own peaks, and each answer is chosen with its siblings' scores, after the first round too
+               (--no-sib-round1: the final answers only); answers a sibling confirms join the fine-tuning set
+               (--no-sib-otf: not). Spectra of the same peptide in two modification states (one more site of
+               one of the run's PTMs, built-in or --extra-ptms) are linked as partners in a retention-time
+               window learnt per run and modification (--no-sib-partners: not), and so are spectra whose
+               peptides differ by one residue at the N- or C-terminus, in a window learnt per run, terminus and
+               residue (--no-sib-term: not), and a spectrum whose mass is that of a confident answer of the run
+               with >= 2 residues removed at one terminus (eluting within 600 s) is offered that truncation, and
+               a spectrum whose answer is such a truncation of a candidate supports it (--no-sib-trunc: neither;
+               --no-sib-partners: none of these)
 
 Hardware
-  --threads N  CPU threads (default, or 0: all)
+  --threads N  CPU threads (default, or 0: all; a number above 4096 is held at 4096)
   --no-gpu     do not use the GPU (also --cpu). By default a GPU is used when one qualifies: CUDA 12+
                driver and 12 GB of memory or more (GPU build); otherwise everything runs on the CPU. It uses
                about 9 GB of the GPU's memory at most ($NOVOCRF_GPU_MEM=GB sets its 8 GB working budget)
   --device N   use GPU N (as numbered by CUDA / CUDA_VISIBLE_DEVICES; default: the first qualifying one); an
-               error if it cannot be used
+               error if it cannot be used (no effect with --no-gpu)
   --gpu-parts L  what runs on the GPU: comma-separated subset of crf,vit,rr1,rr1b,ip,rr2,otf, all, none (the
-               CPU only, as --no-gpu), or default (= all but vit: the CRF Viterbi scan stays on the CPU, which
-               is as fast with about 8 or more cores and moves no lattice scores over PCIe; the GPU scan gives
-               the same results bit for bit)
+               CPU only, as --no-gpu), or default (= all but vit: with crf the GPU decodes most lattices together
+               with their potentials and the CPU the dense ones; vit is a GPU scan of every whole lattice;
+               the results are the same bit for bit)
 ```
 
 ---
@@ -406,6 +484,9 @@ Hardware
 
 - Option values are checked before anything is read: a value that is not a number or is out of range, an unknown
   modification name, or an output that cannot be written stops the program with a message (exit code 2).
+- Where a step cannot apply (for example the sibling fusion on an MGF without retention times), the run goes on
+  without it and the log says so in one line. An option you give that has no effect in its combination (for
+  example `--cross-run` with a single run) gets a note on the terminal.
 - MGF spectra that cannot be decoded (no `PEPMASS`, `CHARGE` 0 or negative, a precursor mass outside 75–50,000 Da,
   no `END IONS`) are skipped with one warning per file; a run with no readable spectrum is an error (exit code 1).
 - A failed or interrupted run leaves no old or half-written CSV under its output names; its log says why it stopped.
@@ -431,8 +512,14 @@ novocrf sample.raw --no-cam --ptms oxidation,acetylation,unmodified_c --extra-pt
 # One round only (half the time)
 novocrf sample.raw --no-otf -o quick.csv
 
-# CPU only, with decoy-based q-values
-novocrf sample.mgf --no-gpu --fdr -o with_q.csv
+# CPU only, even if a GPU qualifies
+novocrf sample.raw --no-gpu -o cpu.csv
+
+# Without the sibling fusion
+novocrf sample.raw --no-siblings -o no_siblings.csv
+
+# Three replicate injections of one sample, each helped by the others' spectra (experimental)
+novocrf rep1.raw rep2.raw rep3.raw --cross-run -o replicates/
 
 # Fractions of one sample, fine-tuned together, one CSV per run
 novocrf fractions/ --pooled-otf -o fractions_results/
