@@ -4,7 +4,8 @@ NovoCRF performs **de novo peptide sequencing** from tandem mass spectra: for ea
 the most likely peptide sequence, with no protein database. It reads:
 
 - **Thermo `.raw`** files and **Bruker timsTOF `.d`** folders directly (with the vendor reader libraries you
-  download once, see [Reading Thermo and Bruker raw files](#reading-thermo-and-bruker-raw-files)), and
+  download once, see [Reading Thermo and Bruker raw files](#reading-thermo-and-bruker-raw-files); **the macOS
+  program reads Thermo `.raw` only**, see [macOS](#macos)), and
 - **MGF** peak lists.
 
 **Run NovoCRF on the raw files. It needs the MS1 scans, to correct each spectrum's precursor, and the collision
@@ -12,8 +13,9 @@ energy recorded in the raw file, which an MGF does not carry. Support for MGF in
 deprecated.**
 
 Everything NovoCRF needs, including the trained model, is inside the program. There is nothing to install and no
-model file to manage. It uses an NVIDIA GPU when the computer has a suitable one and runs on the CPU otherwise
-(see [GPU](#gpu)).
+model file to manage. On Windows and Linux it uses an NVIDIA GPU when the computer has a suitable one and runs on
+the CPU otherwise (see [GPU](#gpu)). On a Mac with Apple silicon it uses the Mac's own GPU and Neural Engine (see
+[macOS](#macos)).
 
 ---
 
@@ -32,12 +34,15 @@ windows/
 linux/
   novocrf                 <- the program (Linux x64)
   DotnetBridge            <- used to read Thermo .raw
+osx/
+  novocrf                 <- the program (macOS on Apple silicon: Thermo .raw and MGF, no timsTOF .d)
+  DotnetBridge            <- used to read Thermo .raw
 ```
 
-Use the `windows/` or `linux/` folder for your platform. Keep the whole release folder together: each program
-finds the shared `vendor_reader/` folder automatically, and reads Thermo `.raw` through the `DotnetBridge` program
-sitting next to it. Nothing has to be installed: `DotnetBridge` carries its own .NET runtime, and `novocrf` carries
-the parts of CUDA it needs.
+Use the `windows/`, `linux/` or `osx/` folder for your platform. Keep the whole release folder together: each
+program finds the shared `vendor_reader/` folder automatically, and reads Thermo `.raw` through the `DotnetBridge`
+program sitting next to it. Nothing has to be installed: `DotnetBridge` carries its own .NET runtime, the Windows and
+Linux `novocrf` carry the parts of CUDA they need, and the macOS `novocrf` uses only what is part of macOS.
 
 ### Checking the download
 
@@ -46,6 +51,9 @@ the parts of CUDA it needs.
 ```
 # Linux
 sha256sum -c SHA256SUMS.txt
+
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
 
 # Windows (PowerShell)
 Get-Content SHA256SUMS.txt | ForEach-Object { $h, $f = $_ -split '\s+', 2; if ((Get-FileHash $f).Hash -eq $h) { "OK      $f" } else { "FAILED  $f" } }
@@ -58,9 +66,10 @@ message if the program file is damaged.
 
 ## System requirements
 
-- **Operating system:** Windows 10 or 11 (x64), or Linux x64 with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+,
-  RHEL / Rocky / AlmaLinux 9+).
-- **CPU:** x86-64 with AVX2 (Intel Haswell (2013) or later, AMD Zen or later).
+- **Operating system:** Windows 10 or 11 (x64), Linux x64 with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+,
+  RHEL / Rocky / AlmaLinux 9+), or macOS 14 (Sonoma) or newer on Apple silicon. **Intel Macs are not supported.**
+- **CPU:** Windows and Linux: x86-64 with AVX2 (Intel Haswell (2013) or later, AMD Zen or later). macOS: Apple
+  silicon, M1 or later.
 - **Memory:** 16 GB of RAM or more is recommended, 32 GB for large timsTOF runs or `--cross-run`. Single runs of
   the paper's test sets used 3.7 to 13.1 GB (Linux, 32 threads, with a GPU; the most was a timsTOF HLA-II run of
   111,840 spectra). With `--cross-run` every run is kept in memory until the end.
@@ -68,19 +77,20 @@ message if the program file is damaged.
   version 525.60.13 or newer on Linux, 527.41 or newer on Windows; CUDA 13 drivers work too). The program contains
   code for every NVIDIA architecture from Volta (V100) through Turing, Ampere (A100, RTX 30), Ada (L40, RTX 40),
   Hopper (H100) and Blackwell (B200, RTX 50), plus a portable form that newer GPUs compile when the program starts.
-  No CUDA toolkit is needed: the driver is enough. Without a suitable GPU everything runs on the CPU.
+  No CUDA toolkit is needed: the driver is enough. Without a suitable GPU everything runs on the CPU. On macOS no
+  NVIDIA GPU is used: the program uses the Mac's built-in GPU and Neural Engine (see [macOS](#macos)).
 
 ---
 
 ## Quick start
 
-Open the `windows/` or `linux/` folder for your platform and run NovoCRF from there.
+Open the `windows/`, `linux/` or `osx/` folder for your platform and run NovoCRF from there.
 
 ```
 # a Thermo raw file (after installing the Thermo reader, see below)
 novocrf sample.raw -o results.csv
 
-# a Bruker timsTOF .d folder (after installing the Bruker reader)
+# a Bruker timsTOF .d folder (after installing the Bruker reader; Windows and Linux only)
 novocrf sample.d -o results.csv
 
 # an MGF file (legacy input: no MS1 precursor correction, no recorded collision energy)
@@ -90,7 +100,7 @@ novocrf spectra.mgf -o results.csv
 novocrf "rawdata/*.raw" -o results/
 ```
 
-(On Linux, write `./novocrf` instead of `novocrf`.)
+(On Linux and macOS, write `./novocrf` instead of `novocrf`.)
 
 **These runs search only two variable modifications: M oxidation and N-terminal acetylation** (with the fixed
 carbamidomethyl C). Phospho, the other N-terminal modifications and unmodified cysteine are searched only when you
@@ -222,6 +232,39 @@ GPU, 102 spectra/s on the CPU alone.
 
 ---
 
+## macOS
+
+The `osx/` program is for **Macs with Apple silicon (M1 or later) and macOS 14 or newer**. It does not run on Intel
+Macs.
+
+- **Input: Thermo `.raw` and MGF only.** Bruker's timsTOF reader library (`timsdata`, from the TDF SDK) is not
+  officially supported on macOS, so the macOS program cannot read timsTOF `.d` folders; given one, it stops with a
+  message. Use the Windows or Linux program for timsTOF data. For Thermo `.raw`, put the same two Net8 DLLs in
+  `vendor_reader/` as on the other platforms (see [Thermo `.raw`](#thermo-raw)).
+- **Hardware:** no CUDA and no NVIDIA GPU. The program uses the Mac's GPU (through Metal), its Neural Engine
+  (through Core ML) and the CPU's matrix units (through Accelerate), all part of macOS. The log's `compute:` line
+  says what runs where. `--no-gpu` runs everything on the CPU. `--device`, `CUDA_VISIBLE_DEVICES` and
+  `NOVOCRF_GPU_MEM` are for NVIDIA GPUs and change nothing on a Mac.
+- **The first run is slower:** macOS compiles the program's Neural Engine networks the first time, which adds about
+  45 s, and keeps them for later runs (in `~/Library/Caches/novocrf/ane`).
+- **Speed:** on an M2 Max (12 CPU cores, 30-core GPU, 64 GB), a Thermo run of 85,732 MS2 spectra (PXD071022, both
+  rounds) took 133 s (643 spectra/s) and at most 9.3 GB of memory. This is not one of the paper's test sets, so
+  compare it with the table above only roughly.
+- **Results are not bit-identical to the Windows and Linux programs'** (another compiler, the Apple GPU, and the
+  Neural Engine computing in half precision), in the same way as between Windows and Linux (see [GPU](#gpu)). Runs
+  of the macOS program on one Mac give identical results.
+- **Signed and notarized:** both programs are signed with a Developer ID and notarized by Apple, so macOS runs them
+  also when they were downloaded through a web browser. The first time it runs each one, macOS checks the
+  notarization online. On a Mac that is offline at that moment, a program downloaded through a browser is refused
+  ("Apple could not verify ..."): run it again once the Mac is online, or remove the download mark once, in the
+  release folder:
+
+  ```
+  xattr -dr com.apple.quarantine osx
+  ```
+
+---
+
 ## Reading Thermo and Bruker raw files
 
 NovoCRF does not include the vendor reader libraries: you download them once from the vendor and accept the
@@ -232,7 +275,8 @@ sub-folder and version do not matter, NovoCRF searches that folder by file name.
 
 1. Download **RawFileReader** from the official Thermo repository:
    <https://github.com/thermofisherlsms/RawFileReader>
-2. In the repository, open `Libs/NetCore/Net8` (the cross-platform build, the same files for Windows and Linux).
+2. In the repository, open `Libs/NetCore/Net8` (the cross-platform build, the same files for Windows, Linux and
+   macOS).
    Each `.nupkg` file is a ZIP archive; from the two packages `thermofisher.commoncore.rawfilereader` and
    `thermofisher.commoncore.data`, extract the DLLs `lib/net8.0/ThermoFisher.CommonCore.RawFileReader.dll` and
    `lib/net8.0/ThermoFisher.CommonCore.Data.dll` (rename a `.nupkg` to `.zip` if your extractor needs it).
@@ -242,6 +286,10 @@ Use `Libs/NetCore/Net8`, not `Libs/Net48`: the Net48 DLLs have the same names bu
 Framework, and NovoCRF skips them (it tells you if those are all it finds). `DotnetBridge` provides the rest.
 
 ### Bruker timsTOF `.d`
+
+**Windows and Linux only.** Bruker does not officially provide the TDF SDK's `timsdata` library for macOS, so the
+macOS program cannot read timsTOF `.d` folders: given one, it stops with a message. Read timsTOF runs with the
+Windows or Linux program.
 
 1. Download the **TDF SDK** from the official Bruker download page (it asks you to sign in with a Bruker account;
    new users can register there):
